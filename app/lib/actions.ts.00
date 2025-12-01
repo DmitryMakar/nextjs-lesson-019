@@ -1,0 +1,177 @@
+'use server';
+
+import { signIn } from '@/auth';
+import { AuthError } from 'next-auth';
+
+import { z } from 'zod';
+import { revalidatePath } from 'next/cache';
+import { redirect } from 'next/navigation';
+
+import pg from 'pg';
+const { Client } = pg;
+
+const FormSchema = z.object({         //DM Zod data validation object
+  id: z.string(),
+  customerId: z.string({
+    invalid_type_error: 'Please select a customer.',
+  }),
+  amount: z.coerce
+    .number()
+    .gt(0, { message: 'Please enter an amount greater than $0.' }), //DM Change it from String to number >0
+  status: z.enum(['pending', 'paid'], {
+    invalid_type_error: 'Please select an invoice status.',
+  }),
+  date: z.string(),
+});
+
+const CreateInvoice = FormSchema.omit({ id: true, date: true }); //DM id and date omitted
+const UpdateInvoice = FormSchema.omit({ id: true, date: true }); //DM id and date omitted 
+
+export type State = {
+  errors?: {
+    customerId?: string[];
+    amount?: string[];
+    status?: string[];
+  };
+  message?: string | null;
+};
+
+export async function createInvoice(prevState: State, formData: FormData) {
+  // Validate form fields using Zod
+  const validatedFields = CreateInvoice.safeParse({  
+    customerId: formData.get('customerId'),
+    amount: formData.get('amount'),
+    status: formData.get('status'),
+  });
+
+  // If form validation fails, return errors early. Otherwise, continue.
+  if (!validatedFields.success) {
+    return {
+      errors: validatedFields.error.flatten().fieldErrors,
+      message: 'Missing Fields. Failed to Create Invoice.',
+    };
+  }
+
+  console.log('validatedFields:',validatedFields)
+  
+  // Prepare data for insertion into the database
+  const { customerId, amount, status } = validatedFields.data;
+  const amountInCents = amount * 100;                   //DM Calculate the  amount in cents 
+  const date = new Date().toISOString().split('T')[0];  //DM Invoice date as YYYY-MM-DD
+  // Test it out:
+  //console.log('customerId = ', customerId);
+  //console.log('amount, cents = ', amountInCents);
+  //console.log('status = ', status);
+  //console.log('invoice date = ', date)
+
+  //insert data into the DB
+  try {
+    const client = new Client({      
+      user: process.env.POSTGRES_USER,
+      host: process.env.POSTGRES_HOST,
+      database: process.env.POSTGRES_DATABASE,
+      password: process.env.POSTGRES_PASSWORD,
+      port: Number(process.env.POSTGRES_PORT),
+    });    
+    await client.connect();
+    const result = await client.query(`insert into invoices 
+      (customer_id, amount, status, date)
+      values ($1, $2, $3, $4)`, [customerId, amountInCents, status, date]);    
+    await client.end();
+    //console.log("invoice insert result:",result.rows); 
+    //return result.rows;    
+  } catch (error) {
+    // If a database error occurs, return a more specific error.
+    return {
+      message: 'Database Error: Failed to Create Invoice.',
+    };
+  }
+
+  //clear the cache and redirect the user
+  revalidatePath('/dashboard/invoices'); //DM  DB updated, thus the path revalidated to fetch fresh data from server
+  redirect('/dashboard/invoices');       //DM redirect the user back to the invoices page from the form
+}
+
+export async function updateInvoice(id: string, prevState: State, formData: FormData) {
+  const validatedFields = UpdateInvoice.safeParse({  
+    customerId: formData.get('customerId'),
+    amount: formData.get('amount'),
+    status: formData.get('status'),
+  });
+ 
+  if (!validatedFields.success) {
+    return {
+      errors: validatedFields.error.flatten().fieldErrors,
+      message: 'Missing Fields. Failed to Update Invoice.',
+    };
+  }
+
+  console.log('validatedFields:', validatedFields) 
+
+  const { customerId, amount, status } = validatedFields.data;
+  const amountInCents = amount * 100;
+ 
+  try {
+    const client = new Client({
+      user: process.env.POSTGRES_USER,
+      host: process.env.POSTGRES_HOST,
+      database: process.env.POSTGRES_DATABASE,
+      password: process.env.POSTGRES_PASSWORD,
+      port: Number(process.env.POSTGRES_PORT),
+    });    
+    await client.connect();
+    const result = await client.query(`update invoices 
+      set customer_id = $1, amount = $2, status = $3
+      where id = $4`, [customerId, amountInCents, status, id]);    
+    await client.end();
+    //console.log("invoice update result:",result.rows); 
+    //return result.rows;    
+  } catch (error) {
+    //We'll log the error to the console for now
+    console.error(error);
+  }
+ 
+  revalidatePath('/dashboard/invoices');
+  redirect('/dashboard/invoices');
+}
+
+export async function deleteInvoice(id: string) { 
+  try {
+    const client = new Client({
+      user: process.env.POSTGRES_USER,
+      host: process.env.POSTGRES_HOST,
+      database: process.env.POSTGRES_DATABASE,
+      password: process.env.POSTGRES_PASSWORD,
+      port: Number(process.env.POSTGRES_PORT),
+    });    
+    await client.connect();
+    const result = await client.query(`delete from invoices 
+      where id = $1`, [id]);    
+    await client.end();
+    //console.log("invoice insert result:",result.rows); 
+    //return result.rows;    
+  } catch (error) {
+    console.error('Database Error:', error);
+    throw new Error('Failed to delete invoice data.');
+  }  
+  revalidatePath('/dashboard/invoices'); //DM initiate a new server request and re-render the invoice table
+}
+
+export async function authenticate(
+  prevState: string | undefined,
+  formData: FormData,
+) {
+  try {
+    await signIn('credentials', formData);
+  } catch (error) {
+    if (error instanceof AuthError) {
+      switch (error.type) {
+        case 'CredentialsSignin':
+          return 'Invalid credentials.';
+        default:
+          return 'Something went wrong.';
+      }
+    }
+    throw error;
+  }
+}
